@@ -17,7 +17,8 @@
 
 //! This includes utilities for hashing and murmur3 hashing.
 
-use arrow::array::Array;
+use arrow::array::{Array, AsArray, GenericListArray, OffsetSizeTrait, PrimitiveArray};
+use arrow::datatypes::{ArrowPrimitiveType, DataType};
 
 #[macro_export]
 macro_rules! hash_array {
@@ -245,6 +246,106 @@ macro_rules! hash_array_decimal {
     };
 }
 
+/// Spark folds the leaves into the row seed in order. A list boundary does not
+/// contribute to the hash, but a null list can mask a non-empty range.
+fn hash_nested_values<O, I, T, H>(
+    outer: &GenericListArray<O>,
+    inner: &GenericListArray<I>,
+    values: &PrimitiveArray<T>,
+    hashes: &mut [H],
+    hash_one: impl Fn(T::Native, H) -> H,
+) where
+    O: OffsetSizeTrait,
+    I: OffsetSizeTrait,
+    T: ArrowPrimitiveType,
+    H: Copy,
+{
+    let outer_offsets = outer.value_offsets();
+    let inner_offsets = inner.value_offsets();
+    let hash_range = |first: usize, end: usize, seed: &mut H| {
+        let start = inner_offsets[first].as_usize();
+        let end = inner_offsets[end].as_usize();
+        if values.null_count() == 0 {
+            for &v in &values.values()[start..end] {
+                *seed = hash_one(v, *seed);
+            }
+        } else {
+            for i in start..end {
+                if values.is_valid(i) {
+                    *seed = hash_one(values.value(i), *seed);
+                }
+            }
+        }
+    };
+
+    for (row, seed) in hashes.iter_mut().enumerate() {
+        if outer.is_null(row) {
+            continue;
+        }
+        let start = outer_offsets[row].as_usize();
+        let end = outer_offsets[row + 1].as_usize();
+        if inner.null_count() == 0 {
+            hash_range(start, end, seed);
+        } else {
+            for i in start..end {
+                if inner.is_valid(i) {
+                    hash_range(i, i + 1, seed);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn try_hash_nested_list<O: OffsetSizeTrait, H: Copy>(
+    outer: &GenericListArray<O>,
+    hashes: &mut [H],
+    hash: impl Fn(&[u8], H) -> H,
+) -> bool {
+    let offsets = outer.value_offsets();
+    if offsets[0] == offsets[hashes.len()] {
+        return true;
+    }
+    let values = outer.values();
+    match values.data_type() {
+        DataType::List(_) => hash_nested_numeric(outer, values.as_list::<i32>(), hashes, hash),
+        DataType::LargeList(_) => hash_nested_numeric(outer, values.as_list::<i64>(), hashes, hash),
+        _ => false,
+    }
+}
+
+fn hash_nested_numeric<O: OffsetSizeTrait, I: OffsetSizeTrait, H: Copy>(
+    outer: &GenericListArray<O>,
+    inner: &GenericListArray<I>,
+    hashes: &mut [H],
+    hash: impl Fn(&[u8], H) -> H,
+) -> bool {
+    use arrow::datatypes::{Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type};
+
+    macro_rules! fold {
+        ($ty:ty, $encode:expr) => {
+            hash_nested_values(
+                outer,
+                inner,
+                inner.values().as_primitive::<$ty>(),
+                hashes,
+                |v, seed| hash(&$encode(v), seed),
+            )
+        };
+    }
+    match inner.values().data_type() {
+        DataType::Int8 => fold!(Int8Type, |v: i8| i32::from(v).to_le_bytes()),
+        DataType::Int16 => fold!(Int16Type, |v: i16| i32::from(v).to_le_bytes()),
+        DataType::Int32 => fold!(Int32Type, i32::to_le_bytes),
+        DataType::Int64 => fold!(Int64Type, i64::to_le_bytes),
+        DataType::Float32 => fold!(Float32Type, |v: f32| crate::float_semantics::hash_input(v)
+            .to_le_bytes()),
+        DataType::Float64 => fold!(Float64Type, |v: f64| crate::float_semantics::hash_input(v)
+            .to_le_bytes()),
+        _ => return false,
+    }
+    true
+}
+
 /// Hash a list array with primitive elements by directly accessing the underlying buffer.
 /// This avoids the overhead of slicing and recursive calls for common cases.
 /// Supports both variable-length lists (with offsets) and fixed-size lists.
@@ -452,8 +553,11 @@ macro_rules! hash_list_with_primitive_elements {
                 $crate::hash_list_primitive!(offsets: $offsets, $list_array, elem_array, $hashes_buffer, hash_decimal, |v| v);
             }
             _ => {
-                // Fall back to recursive approach for complex element types
-                $crate::hash_list_array!($list_array_type, $fallback_offset_type, $col, $hashes_buffer, $recursive_hash_method);
+                if !$crate::hash_funcs::utils::try_hash_nested_list(
+                    $list_array, $hashes_buffer, |bytes, seed| $hash_method(bytes, seed)
+                ) {
+                    $crate::hash_list_array!($list_array_type, $fallback_offset_type, $col, $hashes_buffer, $recursive_hash_method);
+                }
             }
         }
     };

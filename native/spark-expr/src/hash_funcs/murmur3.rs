@@ -626,8 +626,68 @@ mod tests {
         );
     }
 
-    /// `array<array<int>>`: the element is a list rather than a struct, so it takes the same
-    /// non-primitive element path one level deeper.
+    #[test]
+    fn nested_list_hashes_only_visible_leaves_in_order() {
+        use crate::hash_funcs::create_xxhash64_hashes;
+        use arrow::array::{Array, LargeListArray, ListArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        use arrow::datatypes::Field;
+
+        let nan = f32::from_bits(0xffc0_1234);
+        let leaf = Arc::new(Float32Array::from(vec![
+            Some(99.0),
+            Some(-0.0),
+            None,
+            Some(123.0),
+            Some(nan),
+            Some(2.5),
+            Some(77.0),
+        ]));
+        // A null inner list hides 123. The null outer list always hides 77.
+        for inner_valid in [false, true] {
+            let inner = LargeListArray::new(
+                Arc::new(Field::new_list_field(leaf.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([1, 2, 1, 0, 2, 1]),
+                leaf.clone(),
+                (!inner_valid).then(|| NullBuffer::from(vec![true, true, false, true, true, true])),
+            )
+            .slice(1, 5);
+            let outer = ListArray::new(
+                Arc::new(Field::new_list_field(inner.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([0, 4, 1, 0]),
+                Arc::new(inner),
+                Some(NullBuffer::from(vec![true, true, false, true])),
+            )
+            .slice(1, 3);
+            let nested: ArrayRef = Arc::new(outer);
+            let flat: ArrayRef = Arc::new(ListArray::from_iter_primitive::<
+                arrow::datatypes::Float32Type,
+                _,
+                _,
+            >([
+                Some(vec![
+                    Some(0.0),
+                    inner_valid.then_some(123.0),
+                    Some(f32::NAN),
+                    Some(2.5),
+                ]),
+                None,
+                Some(vec![]),
+            ]));
+            let mut actual = [17, 23, 29];
+            let mut expected = actual;
+            create_murmur3_hashes(std::slice::from_ref(&nested), &mut actual).unwrap();
+            create_murmur3_hashes(std::slice::from_ref(&flat), &mut expected).unwrap();
+            assert_eq!(actual, expected);
+
+            let mut actual = [17, 23, 29];
+            let mut expected = actual;
+            create_xxhash64_hashes(&[nested], &mut actual).unwrap();
+            create_xxhash64_hashes(&[flat], &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn test_list_of_list_hashes_match_per_row() {
         use arrow::array::{Int32Builder, ListBuilder};

@@ -54,6 +54,18 @@ fn bench(c: &mut Criterion) {
         // Nested combinations, so each distinct recursion is represented.
         ("struct_of_map_x10", struct_of_map(NUM_ROWS, 10)),
         ("list_of_list_x5x5", list_of_list(NUM_ROWS, 5, 5)),
+        ("list_of_list_empty", list_of_list(NUM_ROWS, 0, 0)),
+        ("list_of_list_singleton", list_of_list(NUM_ROWS, 1, 1)),
+        ("list_of_list_wide", list_of_list(1024, 2, 512)),
+        ("list_of_list_ragged", ragged_list_of_list(NUM_ROWS, 0.0)),
+        (
+            "list_of_list_ragged_sparse",
+            ragged_list_of_list(NUM_ROWS, 0.1),
+        ),
+        (
+            "list_of_list_ragged_dense",
+            ragged_list_of_list(NUM_ROWS, 0.8),
+        ),
         ("map_of_struct_x10", map_of_struct(NUM_ROWS, 10)),
         (
             "list_of_struct_of_map_x5x5",

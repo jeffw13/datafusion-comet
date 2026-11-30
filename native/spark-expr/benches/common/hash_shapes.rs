@@ -30,6 +30,7 @@ use arrow::array::{Int32Array, ListArray, MapFieldNames, StringArray, StructArra
 pub use arrow::array::ArrayRef;
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Fields};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::sync::Arc;
 
 pub const NUM_ROWS: usize = 8192;
@@ -466,4 +467,22 @@ pub fn deep_singleton_list_narrow(num_rows: usize, depth: usize) -> ArrayRef {
         current = Arc::new(ListArray::new(field, offsets, current, None));
     }
     current
+}
+
+pub fn ragged_list_of_list(num_rows: usize, null_rate: f64) -> ArrayRef {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut outer = ListBuilder::new(ListBuilder::new(Int32Builder::new()));
+    for _ in 0..num_rows {
+        for _ in 0..rng.random_range(0..10) {
+            let inner = outer.values();
+            for _ in 0..rng.random_range(0..10) {
+                inner
+                    .values()
+                    .append_option((!rng.random_bool(null_rate)).then(|| rng.random()));
+            }
+            inner.append(!rng.random_bool(null_rate));
+        }
+        outer.append(!rng.random_bool(null_rate));
+    }
+    Arc::new(outer.finish())
 }
